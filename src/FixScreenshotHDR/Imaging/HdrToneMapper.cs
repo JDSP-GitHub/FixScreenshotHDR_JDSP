@@ -137,7 +137,7 @@ public static class HdrToneMapper
         }
     }
 
-    private static int ResolveEffectiveRotation(int dxgiRotation, int texWidth, int texHeight, int logicalWidth, int logicalHeight)
+    internal static int ResolveEffectiveRotation(int dxgiRotation, int texWidth, int texHeight, int logicalWidth, int logicalHeight)
     {
         if (dxgiRotation is 2 or 4)
         {
@@ -413,9 +413,10 @@ public static class HdrToneMapper
                     float b2020 = PqToNits(b10);
 
                     // BT.2020 linear -> BT.709 / sRGB linear
-                    float r709 = Math.Max(0.0f, 1.6604910f * r2020 - 0.5876411f * g2020 - 0.0728499f * b2020) * invSdrNits;
-                    float g709 = Math.Max(0.0f, -0.1245505f * r2020 + 1.1328999f * g2020 - 0.0083494f * b2020) * invSdrNits;
-                    float b709 = Math.Max(0.0f, -0.0181508f * r2020 - 0.1005789f * g2020 + 1.1187297f * b2020) * invSdrNits;
+                    Rec2020ToRec709(r2020, g2020, b2020, out float r709, out float g709, out float b709);
+                    r709 *= invSdrNits;
+                    g709 *= invSdrNits;
+                    b709 *= invSdrNits;
 
                     if (mode == ColorMode.HdrHighlightRollOff)
                     {
@@ -451,6 +452,24 @@ public static class HdrToneMapper
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void Rec2020ToRec709(float r2020, float g2020, float b2020, out float r709, out float g709, out float b709)
+    {
+        r709 = Math.Max(0.0f, 1.6604910f * r2020 - 0.5876411f * g2020 - 0.0728499f * b2020);
+        g709 = Math.Max(0.0f, -0.1245505f * r2020 + 1.1328999f * g2020 - 0.0083494f * b2020);
+        b709 = Math.Max(0.0f, -0.0181508f * r2020 - 0.1005789f * g2020 + 1.1187297f * b2020);
+    }
+
+    internal static float[] BuildPq10ToNitsLut()
+    {
+        var lut = new float[1024];
+        for (int i = 0; i < lut.Length; i++)
+        {
+            lut[i] = PqToNits(i / 1023.0f);
+        }
+        return lut;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float PqToNits(float e)
     {
         const float m1 = 2610.0f / 16384.0f;
@@ -466,7 +485,7 @@ public static class HdrToneMapper
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void MapRotatedCoord(int sx, int sy, int texWidth, int texHeight, int rotation, out int dx, out int dy)
+    internal static void MapRotatedCoord(int sx, int sy, int texWidth, int texHeight, int rotation, out int dx, out int dy)
     {
         switch (rotation)
         {

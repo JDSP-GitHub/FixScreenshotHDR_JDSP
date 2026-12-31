@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using FixScreenshotHDR.Capture;
 using FixScreenshotHDR.Config;
 using FixScreenshotHDR.Hotkeys;
+using FixScreenshotHDR.Imaging;
 using FixScreenshotHDR.Integration;
 using FixScreenshotHDR.Notifications;
 using ColorMode = FixScreenshotHDR.Config.ColorMode;
@@ -34,6 +35,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private ToolStripMenuItem _monitorsHeaderItem = null!;
     private ToolStripMenuItem _modeSdrExactItem = null!;
     private ToolStripMenuItem _modeRollOffItem = null!;
+    private ToolStripMenuItem _autoSdrExactItem = null!;
     private ToolStripMenuItem _overrideWinShiftSItem = null!;
     private ToolStripMenuItem _overridePrintScreenItem = null!;
     private ToolStripMenuItem _backupCtrlShiftSItem = null!;
@@ -46,6 +48,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private MainForm? _mainForm;
     private string? _lastSavedImagePath;
     private bool _lastSavedIsTemporary;
+    private bool _hdrActive = true;
     private bool _isSnipInProgress;
     private bool _disposed;
 
@@ -195,6 +198,17 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         colorModeMenu.DropDownItems.Add(_modeSdrExactItem);
         colorModeMenu.DropDownItems.Add(_modeRollOffItem);
+
+        _autoSdrExactItem = new ToolStripMenuItem("Auto SDR-Exact (HDR Off or SDR Content)");
+        _autoSdrExactItem.Click += (_, _) =>
+        {
+            _settings.AutoSdrExact = !_settings.AutoSdrExact;
+            _settings.Save();
+            SyncMenuChecks();
+            SyncMainForm();
+        };
+        colorModeMenu.DropDownItems.Add(new ToolStripSeparator());
+        colorModeMenu.DropDownItems.Add(_autoSdrExactItem);
         menu.Items.Add(colorModeMenu);
 
         menu.Items.Add(new ToolStripSeparator());
@@ -295,8 +309,10 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void SyncMenuChecks()
     {
         _enabledMenuItem.Checked = _settings.IsEnabled;
-        _modeSdrExactItem.Checked = _settings.ColorMode == ColorMode.SdrExact;
-        _modeRollOffItem.Checked = _settings.ColorMode == ColorMode.HdrHighlightRollOff;
+        ColorMode effectiveMode = AutoColorMode.Resolve(_settings.ColorMode, _settings.AutoSdrExact, _hdrActive);
+        _modeSdrExactItem.Checked = effectiveMode == ColorMode.SdrExact;
+        _modeRollOffItem.Checked = effectiveMode == ColorMode.HdrHighlightRollOff;
+        _autoSdrExactItem.Checked = _settings.AutoSdrExact;
         _overrideWinShiftSItem.Checked = _settings.OverrideWinShiftS;
         _overridePrintScreenItem.Checked = _settings.OverridePrintScreen;
         _backupCtrlShiftSItem.Checked = _settings.EnableBackupHotkeyCtrlShiftS;
@@ -374,6 +390,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void ApplyUpdatedSettingsFromForm(AppSettings updated, bool runAtStartup)
     {
         _settings.ColorMode = updated.ColorMode;
+        _settings.AutoSdrExact = updated.AutoSdrExact;
         _settings.OverrideWinShiftS = updated.OverrideWinShiftS;
         _settings.OverridePrintScreen = updated.OverridePrintScreen;
         _settings.EnableBackupHotkeyCtrlShiftS = updated.EnableBackupHotkeyCtrlShiftS;
@@ -397,6 +414,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         try
         {
             var monitors = DxgiScreenCapturer.ProbeMonitors();
+            _hdrActive = monitors.Count == 0 || monitors.Any(m => m.IsHdrActive);
             if (monitors.Count == 0)
             {
                 _monitorsHeaderItem.Text = "Monitors: None detected";
@@ -449,7 +467,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             }
 
             List<Rectangle> windowSnapshot = DxgiScreenCapturer.CaptureWindowBoundsSnapshot();
-            using CaptureResult capture = _capturer.CaptureVirtualDesktop(_settings.ColorMode);
+            using CaptureResult capture = _capturer.CaptureVirtualDesktop(_settings.ColorMode, _settings.AutoSdrExact);
 
             using var overlay = new SnipOverlayForm(
                 capture.Canvas,
@@ -468,7 +486,7 @@ public sealed class TrayApplicationContext : ApplicationContext
                     sel.Width,
                     sel.Height);
 
-                using Bitmap cropped = CropOpaqueBitmap(capture.Canvas, cropRect);
+                using Bitmap cropped = CropOpaqueBitmap(capture.SelectCanvas(cropRect), cropRect);
                 byte[] pngBytes = EncodePng(cropped);
 
                 CopyPngAndBitmapToClipboard(cropped, pngBytes);

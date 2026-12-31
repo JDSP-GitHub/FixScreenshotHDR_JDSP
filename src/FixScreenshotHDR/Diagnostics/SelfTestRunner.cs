@@ -72,7 +72,8 @@ public static class SelfTestRunner
             ("6. Lossless PNG & Settings Serialization Round-Trip", TestPngAndSettingsRoundTrip),
             ("7. Windows Notification Center & Snipping Tool Editor Integration", TestWindowsNotificationAndSnippingIntegration),
             ("8. Master ON/OFF Hook Toggle & MainForm UI Smoke Verification", TestMasterToggleAndMainFormUi),
-            ("9. Neutral Gray Overlay & 240Hz Dirty-Rect Drag Performance", TestOverlayNeutralGrayAndSpeed)
+            ("9. Neutral Gray Overlay & 240Hz Dirty-Rect Drag Performance", TestOverlayNeutralGrayAndSpeed),
+            ("10. Automatic SDR-Exact Switching", TestAutoSdrExact)
         };
 
         int failures = 0;
@@ -363,6 +364,62 @@ public static class SelfTestRunner
         return $"2560x1440 GPU staging copy + LUT tone map in {ms:F2} ms; pixel=(255,204,118)";
     }
 
+    private static unsafe string TestAutoSdrExact()
+    {
+        static void Check(bool ok, string what)
+        {
+            if (!ok) throw new InvalidOperationException(what);
+        }
+
+        const ColorMode RollOff = ColorMode.HdrHighlightRollOff;
+        Check(AutoColorMode.Resolve(RollOff, autoSdrExact: true, hdrActive: false) == ColorMode.SdrExact, "HDR off must use SDR-Exact.");
+        Check(AutoColorMode.Resolve(RollOff, autoSdrExact: true, hdrActive: true) == RollOff, "HDR on must keep the selected mode.");
+        Check(AutoColorMode.Resolve(RollOff, autoSdrExact: false, hdrActive: false) == RollOff, "Auto off must keep the selected mode.");
+
+        // 4x2 frame: every pixel is SDR white except (3,1), which is an HDR highlight in one channel.
+        foreach (float scale in new[] { 1.0f, 2.5f, 3.75f, 6.0f })
+        {
+            var fp16 = new ushort[4 * 2 * 4];
+            Array.Fill(fp16, BitConverter.HalfToUInt16Bits((Half)scale));
+            fp16[7 * 4 + 1] = BitConverter.HalfToUInt16Bits((Half)(scale * 1.5f));
+
+            uint white = PqCode(scale * 80.0f);
+            var pq10 = new uint[4 * 2];
+            Array.Fill(pq10, white | (white << 10) | (white << 20));
+            uint bright = PqCode(scale * 80.0f * 1.5f);
+            pq10[7] = bright | (bright << 10) | (bright << 20);
+
+            fixed (ushort* pFp16 = fp16)
+            fixed (uint* pPq10 = pq10)
+            {
+                foreach (var (ptr, pitch, format) in new[] { ((IntPtr)pFp16, 32, 10u), ((IntPtr)pPq10, 16, 24u) })
+                {
+                    // Placed at (2,1) on a larger canvas, as a second monitor would be.
+                    var mask = new HdrContentMask(8, 6);
+                    mask.Mark(ptr, pitch, 4, 2, format, 12, 1, scale, 2, 1, 4, 2);
+                    Check(!mask.ContainsHdr(new Rectangle(2, 1, 3, 2)), $"SDR white was taken for HDR at {scale:F2}x (format {format}).");
+                    Check(mask.ContainsHdr(new Rectangle(5, 2, 1, 1)), $"HDR highlight was missed at {scale:F2}x (format {format}).");
+                    Check(mask.ContainsHdr(new Rectangle(0, 0, 8, 6)), $"HDR highlight was missed in the full frame at {scale:F2}x (format {format}).");
+
+                    // Rotated 90 degrees, source (3,1) lands on logical (0,3).
+                    var rotated = new HdrContentMask(2, 4);
+                    rotated.Mark(ptr, pitch, 4, 2, format, 12, 2, scale, 0, 0, 2, 4);
+                    Check(rotated.ContainsHdr(new Rectangle(0, 3, 1, 1)), "HDR highlight is misplaced on a rotated display.");
+                    Check(!rotated.ContainsHdr(new Rectangle(0, 0, 2, 3)), "SDR area is misplaced on a rotated display.");
+                }
+            }
+        }
+
+        return "HDR-off override, SDR white vs. HDR highlight (FP16 + PQ10) at 1.0x-6.0x, and rotation verified";
+
+        static uint PqCode(float nits)
+        {
+            float p = MathF.Pow(nits / 10000.0f, 2610.0f / 16384.0f);
+            float e = MathF.Pow((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f);
+            return (uint)MathF.Round(e * 1023.0f);
+        }
+    }
+
     private static string TestPngAndSettingsRoundTrip()
     {
         using (var bmp = new Bitmap(16, 16, PixelFormat.Format24bppRgb))
@@ -393,6 +450,7 @@ public static class SelfTestRunner
             var original = new AppSettings
             {
                 ColorMode = ColorMode.HdrHighlightRollOff,
+                AutoSdrExact = false,
                 IsEnabled = false,
                 OverrideWinShiftS = false,
                 OverridePrintScreen = true,
@@ -406,6 +464,7 @@ public static class SelfTestRunner
 
             var reloaded = AppSettings.LoadFrom(tempPath);
             if (reloaded.ColorMode != original.ColorMode ||
+                reloaded.AutoSdrExact != original.AutoSdrExact ||
                 reloaded.IsEnabled != original.IsEnabled ||
                 reloaded.OverrideWinShiftS != original.OverrideWinShiftS ||
                 reloaded.OverridePrintScreen != original.OverridePrintScreen ||

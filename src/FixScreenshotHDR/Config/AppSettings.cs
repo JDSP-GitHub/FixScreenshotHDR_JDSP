@@ -29,6 +29,12 @@ public sealed class AppSettings
     };
 
     public ColorMode ColorMode { get; set; } = ColorMode.SdrExact;
+
+    /// <summary>
+    /// Uses SDR-Exact while Windows HDR is off, and for snips that contain only SDR content,
+    /// without changing the saved <see cref="ColorMode"/>.
+    /// </summary>
+    public bool AutoSdrExact { get; set; } = true;
     public bool IsEnabled { get; set; } = true;
     public bool OverrideWinShiftS { get; set; } = true;
     public bool OverridePrintScreen { get; set; } = true;

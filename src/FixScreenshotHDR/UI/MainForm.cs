@@ -4,6 +4,7 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using FixScreenshotHDR.Capture;
 using FixScreenshotHDR.Config;
+using FixScreenshotHDR.Imaging;
 using FixScreenshotHDR.Integration;
 using Microsoft.Win32;
 using ColorMode = FixScreenshotHDR.Config.ColorMode;
@@ -53,6 +54,7 @@ public sealed class MainForm : Form
     private readonly GradientToggleSwitch _setWinShiftSToggle;
     private readonly GradientToggleSwitch _setPrintScreenToggle;
     private readonly GradientToggleSwitch _setCtrlShiftSToggle;
+    private readonly GradientToggleSwitch _setAutoSdrExactToggle;
     private readonly GradientSegmentControl _settingsToneSegment;
     private readonly GradientToggleSwitch _setStartupToggle;
     private readonly GradientToggleSwitch _setAutoSaveToggle;
@@ -60,6 +62,7 @@ public sealed class MainForm : Form
     private readonly GradientToggleSwitch _setAutoOpenToggle;
 
     private AppSettings _currentSettings = new();
+    private bool _hdrActive = true;
     private bool _runAtStartup;
     private string? _lastSavedPath;
     private bool _suppressEvents;
@@ -607,6 +610,17 @@ public sealed class MainForm : Form
                 SyncSettingsControlsAndEmit();
             });
 
+        _setAutoSdrExactToggle = AddSettingsSwitchRow(
+            shortcutsCard,
+            "Auto SDR-Exact",
+            "When Windows HDR is off or the snip is SDR",
+            ref sy,
+            val =>
+            {
+                _currentSettings.AutoSdrExact = val;
+                SyncSettingsControlsAndEmit();
+            });
+
         var scToneHeader = new Label
         {
             Text = "COLOR TONE MODE",
@@ -827,6 +841,7 @@ public sealed class MainForm : Form
             _currentSettings = new AppSettings
             {
                 ColorMode = settings.ColorMode,
+                AutoSdrExact = settings.AutoSdrExact,
                 IsEnabled = settings.IsEnabled,
                 OverrideWinShiftS = settings.OverrideWinShiftS,
                 OverridePrintScreen = settings.OverridePrintScreen,
@@ -860,9 +875,29 @@ public sealed class MainForm : Form
             monitors = new List<CapturedMonitorInfo>();
         }
 
+        SetHdrActive(IsHdrActive(monitors));
         UpdateDisplayKpis(monitors);
         PopulateMiniDisplays(monitors);
         PopulateFullDisplayMeters(monitors);
+    }
+
+    // With no readable monitors the HDR state is unknown, so leave the selected mode alone.
+    private static bool IsHdrActive(List<CapturedMonitorInfo> monitors) =>
+        monitors.Count == 0 || monitors.Any(m => m.IsHdrActive);
+
+    private void SetHdrActive(bool active)
+    {
+        _hdrActive = active;
+        bool wasSuppressed = _suppressEvents;
+        _suppressEvents = true;
+        try
+        {
+            SyncAllControlsVisual();
+        }
+        finally
+        {
+            _suppressEvents = wasSuppressed;
+        }
     }
 
     public void RefreshHistory()
@@ -1097,13 +1132,20 @@ public sealed class MainForm : Form
             ? $"Intercepting {string.Join(" · ", keys)}"
             : "Active manually via tray or \"Take Screenshot\"";
 
-        bool isExact = _currentSettings.ColorMode == ColorMode.SdrExact;
+        ColorMode effectiveMode = AutoColorMode.Resolve(_currentSettings.ColorMode, _currentSettings.AutoSdrExact, _hdrActive);
+        bool isExact = effectiveMode == ColorMode.SdrExact;
+        bool isForcedExact = effectiveMode != _currentSettings.ColorMode;
         _kpiToneCard.ValueText = isExact ? "SDR 1:1" : "Roll-Off";
         _overviewToneSegment.SelectedIndex = isExact ? 0 : 1;
         _settingsToneSegment.SelectedIndex = isExact ? 0 : 1;
-        _overviewToneDescLabel.Text = isExact
-            ? "Exact 1:1 SDR colors & #FFFFFF"
-            : "Smooth roll-off on >0.85 HDR highlights";
+        _kpiToneCard.SubText = isForcedExact ? "Auto: HDR is off" : "Click to toggle";
+        _overviewToneDescLabel.Text = isForcedExact
+            ? "Auto: Roll-Off returns when HDR is on"
+            : isExact
+                ? "Exact 1:1 SDR colors & #FFFFFF"
+                : _currentSettings.AutoSdrExact
+                    ? "Roll-off for HDR, exact for SDR snips"
+                    : "Smooth roll-off on >0.85 HDR highlights";
 
         _chipWinShiftS.Checked = _currentSettings.OverrideWinShiftS;
         _chipPrintScreen.Checked = _currentSettings.OverridePrintScreen;
@@ -1114,6 +1156,7 @@ public sealed class MainForm : Form
         _setWinShiftSToggle.Checked = _currentSettings.OverrideWinShiftS;
         _setPrintScreenToggle.Checked = _currentSettings.OverridePrintScreen;
         _setCtrlShiftSToggle.Checked = _currentSettings.EnableBackupHotkeyCtrlShiftS;
+        _setAutoSdrExactToggle.Checked = _currentSettings.AutoSdrExact;
         _setStartupToggle.Checked = _runAtStartup;
         _setAutoSaveToggle.Checked = _currentSettings.AutoSaveToScreenshotsFolder;
         _setToastToggle.Checked = _currentSettings.ShowCaptureToast;
@@ -1303,6 +1346,24 @@ public sealed class MainForm : Form
         if (IsHandleCreated && !IsDisposed)
         {
             BeginInvoke(PopulateDisplays);
+        }
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+
+        // Catch an HDR toggle (Win+Alt+B or Settings) even if Windows raised no display-change event for it.
+        try
+        {
+            if (IsHdrActive(DxgiScreenCapturer.ProbeMonitors()) != _hdrActive)
+            {
+                PopulateDisplays();
+            }
+        }
+        catch
+        {
+            // Keep the last known state if outputs cannot be read.
         }
     }
 

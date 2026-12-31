@@ -19,7 +19,10 @@ public sealed record CapturedMonitorInfo(
     int ColorSpace,
     int BitsPerColor,
     float MaxLuminance,
-    bool UsedGdiFallback);
+    bool UsedGdiFallback)
+{
+    public bool IsHdrActive => AutoColorMode.IsHdrColorSpace(ColorSpace);
+}
 
 public sealed class CaptureResult : IDisposable
 {
@@ -28,9 +31,22 @@ public sealed class CaptureResult : IDisposable
     public required IReadOnlyList<CapturedMonitorInfo> Monitors { get; init; }
     public required double CaptureMilliseconds { get; init; }
 
+    /// <summary>SDR-Exact rendering of the same frame. Set only when the mode is chosen per snip.</summary>
+    public Bitmap? SdrExactCanvas { get; init; }
+    public HdrContentMask? HdrContent { get; init; }
+
+    /// <summary>
+    /// Returns the canvas to crop from: SDR-Exact when the region holds only SDR content, otherwise the selected mode.
+    /// </summary>
+    public Bitmap SelectCanvas(Rectangle cropRect) =>
+        SdrExactCanvas is not null && HdrContent is not null && !HdrContent.ContainsHdr(cropRect)
+            ? SdrExactCanvas
+            : Canvas;
+
     public void Dispose()
     {
         Canvas.Dispose();
+        SdrExactCanvas?.Dispose();
     }
 }
 
@@ -66,6 +82,9 @@ public sealed class DxgiScreenCapturer : IDisposable
         87, // DXGI_FORMAT_B8G8R8A8_UNORM
         28  // DXGI_FORMAT_R8G8B8A8_UNORM
     ];
+
+    /// <summary>Second output of a capture: the SDR-Exact pixels and where HDR content was found.</summary>
+    private sealed record SdrExactLayer(IntPtr Scan0, int Stride, HdrContentMask HdrContent);
 
     private sealed class CachedDevice
     {
@@ -513,7 +532,7 @@ public sealed class DxgiScreenCapturer : IDisposable
     /// <summary>
     /// Captures the entire virtual desktop into an SDR-normalized 32bpp bitmap using on-demand DXGI Desktop Duplication.
     /// </summary>
-    public CaptureResult CaptureVirtualDesktop(ColorMode colorMode)
+    public CaptureResult CaptureVirtualDesktop(ColorMode colorMode, bool autoSdrExact = false)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         IntPtr prevDpi = SetThreadDpiAwarenessContext(DpiAwarenessPerMonitorV2);
@@ -605,13 +624,32 @@ public sealed class DxgiScreenCapturer : IDisposable
             var canvas = new Bitmap(virtualBounds.Width, virtualBounds.Height, PixelFormat.Format32bppPArgb);
             var monitorInfos = new List<CapturedMonitorInfo>(outputTargets.Count);
 
+            // The snip region is not known yet, so keep both renderings and choose once it is.
+            bool choosePerSnip = autoSdrExact &&
+                colorMode != ColorMode.SdrExact &&
+                outputTargets.Any(t => AutoColorMode.IsHdrColorSpace(t.Desc.ColorSpace));
+            Bitmap? exactCanvas = null;
+            HdrContentMask? hdrContent = null;
+
             try
             {
+                if (choosePerSnip)
+                {
+                    exactCanvas = new Bitmap(virtualBounds.Width, virtualBounds.Height, PixelFormat.Format32bppPArgb);
+                    hdrContent = new HdrContentMask(virtualBounds.Width, virtualBounds.Height);
+                }
+
                 var canvasRect = new Rectangle(0, 0, virtualBounds.Width, virtualBounds.Height);
                 BitmapData bmpData = canvas.LockBits(canvasRect, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+                BitmapData? exactData = null;
 
                 try
                 {
+                    exactData = exactCanvas?.LockBits(canvasRect, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+                    SdrExactLayer? exactLayer = exactData is not null && hdrContent is not null
+                        ? new SdrExactLayer(exactData.Scan0, exactData.Stride, hdrContent)
+                        : null;
+
                     foreach (var target in outputTargets)
                     {
                         Rectangle monRect = target.Desc.DesktopCoordinates.ToRectangle();
@@ -630,13 +668,14 @@ public sealed class DxgiScreenCapturer : IDisposable
                             target.Output,
                             target.Desc,
                             whiteScale,
-                            colorMode,
+                            AutoColorMode.Resolve(colorMode, autoSdrExact, AutoColorMode.IsHdrColorSpace(target.Desc.ColorSpace)),
                             bmpData.Scan0,
                             bmpData.Stride,
                             dstX,
                             dstY,
                             monRect.Width,
                             monRect.Height,
+                            exactLayer,
                             out uint capturedFormat);
 
                         if (capturedDxgi)
@@ -658,6 +697,10 @@ public sealed class DxgiScreenCapturer : IDisposable
                         {
                             // Fallback to GDI BitBlt if DXGI duplication is blocked on a virtual/USB display.
                             CopyOutputViaGdiFallback(monRect, bmpData.Scan0, bmpData.Stride, dstX, dstY);
+                            if (exactLayer is not null)
+                            {
+                                CopyOutputViaGdiFallback(monRect, exactLayer.Scan0, exactLayer.Stride, dstX, dstY);
+                            }
                             monitorInfos.Add(new CapturedMonitorInfo(
                                 target.Desc.DeviceName,
                                 friendly,
@@ -676,6 +719,10 @@ public sealed class DxgiScreenCapturer : IDisposable
                 finally
                 {
                     canvas.UnlockBits(bmpData);
+                    if (exactData is not null)
+                    {
+                        exactCanvas!.UnlockBits(exactData);
+                    }
                     _pokeWindow?.HideQuietly();
                 }
 
@@ -685,12 +732,15 @@ public sealed class DxgiScreenCapturer : IDisposable
                     Canvas = canvas,
                     VirtualBounds = virtualBounds,
                     Monitors = monitorInfos,
-                    CaptureMilliseconds = sw.Elapsed.TotalMilliseconds
+                    CaptureMilliseconds = sw.Elapsed.TotalMilliseconds,
+                    SdrExactCanvas = exactCanvas,
+                    HdrContent = hdrContent
                 };
             }
             catch
             {
                 canvas.Dispose();
+                exactCanvas?.Dispose();
                 throw;
             }
             finally
@@ -909,6 +959,7 @@ public sealed class DxgiScreenCapturer : IDisposable
         int dstOffsetY,
         int logicalWidth,
         int logicalHeight,
+        SdrExactLayer? exactLayer,
         out uint capturedFormat)
     {
         capturedFormat = 0;
@@ -967,6 +1018,7 @@ public sealed class DxgiScreenCapturer : IDisposable
                                     dstOffsetY,
                                     logicalWidth,
                                     logicalHeight,
+                                    exactLayer,
                                     out capturedFormat);
                             }
                             catch
@@ -1065,6 +1117,7 @@ public sealed class DxgiScreenCapturer : IDisposable
         int dstOffsetY,
         int logicalWidth,
         int logicalHeight,
+        SdrExactLayer? exactLayer,
         out uint capturedFormat)
     {
         capturedFormat = 0;
@@ -1144,6 +1197,43 @@ public sealed class DxgiScreenCapturer : IDisposable
                     dstOffsetY,
                     logicalWidth,
                     logicalHeight);
+
+                if (exactLayer is not null)
+                {
+                    HdrToneMapper.ConvertToBgra32(
+                        mapped.pData,
+                        (int)mapped.RowPitch,
+                        (int)texDesc.Width,
+                        (int)texDesc.Height,
+                        texDesc.Format,
+                        outputDesc.ColorSpace,
+                        outputDesc.Rotation,
+                        whiteScale,
+                        ColorMode.SdrExact,
+                        exactLayer.Scan0,
+                        exactLayer.Stride,
+                        dstOffsetX,
+                        dstOffsetY,
+                        logicalWidth,
+                        logicalHeight);
+
+                    if (AutoColorMode.IsHdrColorSpace(outputDesc.ColorSpace))
+                    {
+                        exactLayer.HdrContent.Mark(
+                            mapped.pData,
+                            (int)mapped.RowPitch,
+                            (int)texDesc.Width,
+                            (int)texDesc.Height,
+                            texDesc.Format,
+                            outputDesc.ColorSpace,
+                            outputDesc.Rotation,
+                            whiteScale,
+                            dstOffsetX,
+                            dstOffsetY,
+                            logicalWidth,
+                            logicalHeight);
+                    }
+                }
                 return true;
             }
             finally
