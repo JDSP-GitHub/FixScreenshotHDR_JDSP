@@ -4,7 +4,6 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using FixScreenshotHDR.Capture;
 using FixScreenshotHDR.Config;
-using FixScreenshotHDR.Display;
 using FixScreenshotHDR.Imaging;
 using FixScreenshotHDR.Integration;
 using Microsoft.Win32;
@@ -14,7 +13,6 @@ namespace FixScreenshotHDR.UI;
 
 public sealed class MainForm : Form
 {
-    private const int DisplayPollIntervalMs = 500;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     private const int DWMWA_BORDER_COLOR = 34;
     private const int DWMWCP_ROUND = 2;
@@ -65,11 +63,6 @@ public sealed class MainForm : Form
 
     private AppSettings _currentSettings = new();
     private bool _hdrActive = true;
-    private readonly System.Windows.Forms.Timer _displayPollTimer;
-    private Dictionary<string, DisplayColorRecord>? _polledDisplays;
-    private List<CapturedMonitorInfo> _shownMonitors = new();
-    private bool _displayPollBusy;
-    private bool _recheckDisplays;
     private bool _runAtStartup;
     private string? _lastSavedPath;
     private bool _suppressEvents;
@@ -783,10 +776,6 @@ public sealed class MainForm : Form
 
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         PopulateDisplays();
-
-        // Windows raises no display-change event when the SDR content brightness slider moves, so poll for it.
-        _displayPollTimer = new System.Windows.Forms.Timer { Interval = DisplayPollIntervalMs };
-        _displayPollTimer.Tick += (_, _) => RefreshDisplaysIfChanged();
         RefreshHistory();
     }
 
@@ -874,73 +863,30 @@ public sealed class MainForm : Form
         }
     }
 
-    public void PopulateDisplays() => ShowMonitors(ProbeMonitorsOrEmpty());
-
-    private static List<CapturedMonitorInfo> ProbeMonitorsOrEmpty()
+    public void PopulateDisplays()
     {
+        List<CapturedMonitorInfo> monitors;
         try
         {
-            return DxgiScreenCapturer.ProbeMonitors();
+            monitors = DxgiScreenCapturer.ProbeMonitors();
         }
         catch
         {
-            return new List<CapturedMonitorInfo>();
+            monitors = new List<CapturedMonitorInfo>();
         }
+
+        ShowDisplays(monitors);
     }
 
-    private void ShowMonitors(List<CapturedMonitorInfo> monitors)
+    /// <summary>
+    /// Shows monitor values that were already read, such as those of the latest snip.
+    /// </summary>
+    public void ShowDisplays(List<CapturedMonitorInfo> monitors)
     {
-        _shownMonitors = monitors;
         SetHdrActive(IsHdrActive(monitors));
         UpdateDisplayKpis(monitors);
         PopulateMiniDisplays(monitors);
         PopulateFullDisplayMeters(monitors);
-    }
-
-    /// <summary>
-    /// Follows the SDR brightness slider and HDR toggles while the window is on screen. The CCD query runs off the
-    /// UI thread, and the cards are rebuilt only when a shown value differs.
-    /// </summary>
-    private async void RefreshDisplaysIfChanged()
-    {
-        if (_displayPollBusy || !Visible || WindowState == FormWindowState.Minimized ||
-            Application.OpenForms.OfType<SnipOverlayForm>().Any()) // Keep region dragging smooth.
-        {
-            return;
-        }
-
-        _displayPollBusy = true;
-        try
-        {
-            Dictionary<string, DisplayColorRecord> displays = await Task.Run(DisplayColorInfo.QueryActiveDisplays);
-            bool changed = _polledDisplays is null ||
-                displays.Count != _polledDisplays.Count ||
-                displays.Any(d => !_polledDisplays.TryGetValue(d.Key, out DisplayColorRecord? old) || old != d.Value);
-
-            if (IsDisposed || (!changed && !_recheckDisplays))
-            {
-                return;
-            }
-
-            // DXGI can report an HDR toggle slightly later than CCD, so look once more on the next tick.
-            _polledDisplays = displays;
-            _recheckDisplays = changed;
-
-            List<CapturedMonitorInfo> monitors = await Task.Run(ProbeMonitorsOrEmpty);
-            _recheckDisplays |= monitors.Count == 0;
-            if (!IsDisposed && !monitors.SequenceEqual(_shownMonitors))
-            {
-                ShowMonitors(monitors);
-            }
-        }
-        catch
-        {
-            // Keep the last known values; the next tick tries again.
-        }
-        finally
-        {
-            _displayPollBusy = false;
-        }
     }
 
     // With no readable monitors the HDR state is unknown, so leave the selected mode alone.
@@ -1411,16 +1357,22 @@ public sealed class MainForm : Form
         }
     }
 
-    protected override void OnVisibleChanged(EventArgs e)
-    {
-        base.OnVisibleChanged(e);
-        _displayPollTimer.Enabled = Visible; // No polling while hidden in the tray.
-    }
-
     protected override void OnActivated(EventArgs e)
     {
         base.OnActivated(e);
-        RefreshDisplaysIfChanged();
+
+        // Catch an HDR toggle (Win+Alt+B or Settings) even if Windows raised no display-change event for it.
+        try
+        {
+            if (IsHdrActive(DxgiScreenCapturer.ProbeMonitors()) != _hdrActive)
+            {
+                PopulateDisplays();
+            }
+        }
+        catch
+        {
+            // Keep the last known state if outputs cannot be read.
+        }
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -1438,7 +1390,6 @@ public sealed class MainForm : Form
         if (disposing)
         {
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
-            _displayPollTimer.Dispose();
             _appIcon?.Dispose();
         }
         base.Dispose(disposing);

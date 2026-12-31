@@ -409,6 +409,20 @@ public sealed class TrayApplicationContext : ApplicationContext
         SyncMenuChecks();
     }
 
+    /// <summary>
+    /// Updates White Scale and the HDR state from the values this snip was captured with, even if it was cancelled.
+    /// </summary>
+    private void ShowSnipDisplays(IReadOnlyList<CapturedMonitorInfo> monitors)
+    {
+        _hdrActive = monitors.Count == 0 || monitors.Any(m => m.IsHdrActive);
+        SyncMenuChecks();
+
+        if (_mainForm is not null && !_mainForm.IsDisposed)
+        {
+            _mainForm.ShowDisplays(monitors.ToList());
+        }
+    }
+
     private void RefreshMonitorsMenuText()
     {
         try
@@ -513,6 +527,9 @@ public sealed class TrayApplicationContext : ApplicationContext
                     }
                 }
             }
+
+            // After the snip is copied and saved, so redrawing the window never delays it.
+            ShowSnipDisplays(capture.Monitors);
         }
         catch (Exception ex)
         {
